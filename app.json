@@ -8,9 +8,15 @@
     "scheme": "grouptrip",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon"
+      "icon": "./assets/expo.icon",
+      "bundleIdentifier": "com.aruben.grouptrip",
+      "usesAppleSignIn": true,
+      "infoPlist": {
+        "LSApplicationQueriesSchemes": ["venmo"]
+      }
     },
     "android": {
+      "package": "com.aruben.grouptrip",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -25,6 +31,14 @@
     },
     "plugins": [
       "expo-router",
+      "expo-apple-authentication",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Attach receipt photos to shared expenses.",
+          "cameraPermission": "Photograph receipts for shared expenses."
+        }
+      ],
       [
         "expo-splash-screen",
         {

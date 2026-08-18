@@ -1,0 +1,19 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /receipts/{tripId}/{fileName} {
+      function isMember() {
+        return request.auth != null
+          && firestore.exists(/databases/(default)/documents/trips/$(tripId)/members/$(request.auth.uid));
+      }
+      allow read: if isMember();
+      allow write: if isMember()
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

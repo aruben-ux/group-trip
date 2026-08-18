@@ -1,0 +1,202 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function memberDoc(tripId, uid) {
+      return /databases/$(database)/documents/trips/$(tripId)/members/$(uid);
+    }
+
+    function notLeft(data) {
+      return !('leftAt' in data) || data.leftAt == null;
+    }
+
+    // Active member: has a member doc without a leftAt tombstone.
+    function isMember(tripId) {
+      return signedIn()
+        && exists(memberDoc(tripId, request.auth.uid))
+        && notLeft(get(memberDoc(tripId, request.auth.uid)).data);
+    }
+
+    function isHost(tripId) {
+      return isMember(tripId)
+        && get(memberDoc(tripId, request.auth.uid)).data.role == 'host';
+    }
+
+    function inviteDoc(code) {
+      return /databases/$(database)/documents/invites/$(code);
+    }
+
+    // Join-shaped write: own uid, member role, not tombstoned, carrying a
+    // live invite code that points at this trip.
+    function isValidJoin(tripId, uid) {
+      return signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.role == 'member'
+        && request.resource.data.leftAt == null
+        && request.resource.data.inviteCode is string
+        && get(inviteDoc(request.resource.data.inviteCode)).data.tripId == tripId
+        && get(inviteDoc(request.resource.data.inviteCode)).data.active == true;
+    }
+
+    // Collection-group query powering the "my trips" list: a user may list
+    // only their own membership docs across all trips (the query must filter
+    // uid == their own, which rules prove via resource.data.uid).
+    match /{path=**}/members/{memberId} {
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == uid;
+      // Account deletion removes the user doc (then the Auth user).
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /invites/{code} {
+      // get-only: the code itself is the capability; no listing codes.
+      allow get: if signedIn();
+      allow list: if false;
+      // getAfter: at trip creation the trip + member docs land in the same
+      // batch, so the plain get() would not see them yet.
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && getAfter(/databases/$(database)/documents/trips/$(request.resource.data.tripId)).data.hostUid == request.auth.uid;
+      allow update: if signedIn() && isHost(resource.data.tripId);
+      allow delete: if signedIn() && isHost(resource.data.tripId);
+    }
+
+    match /trips/{tripId} {
+      allow get, list: if isMember(tripId);
+      allow create: if signedIn()
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.memberCount == 1;
+      // Host edits anything (except transferring hostUid). Any member —
+      // including one whose member doc is created in this same batch (join)
+      // — may change ONLY memberCount, and only by ±1.
+      allow update: if (isHost(tripId)
+          && request.resource.data.hostUid == resource.data.hostUid)
+        || (signedIn()
+            && existsAfter(memberDoc(tripId, request.auth.uid))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCount'])
+            && (request.resource.data.memberCount == resource.data.memberCount + 1
+                || request.resource.data.memberCount == resource.data.memberCount - 1));
+      allow delete: if isHost(tripId);
+
+      match /members/{uid} {
+        allow read: if isMember(tripId);
+
+        // Host bootstraps their own member doc when creating the trip
+        // (same batch as the trip doc, hence getAfter).
+        allow create: if signedIn()
+          && request.auth.uid == uid
+          && request.resource.data.uid == uid
+          && request.resource.data.role == 'host'
+          && notLeft(request.resource.data)
+          && getAfter(/databases/$(database)/documents/trips/$(tripId)).data.hostUid == request.auth.uid;
+
+        // Join with a live invite code (create), or rejoin after leaving
+        // (update via the same join-shaped write).
+        allow create: if isValidJoin(tripId, uid);
+        allow update: if resource.data.role == 'member' && isValidJoin(tripId, uid);
+
+        // Leave (self) or kick (host): tombstone by setting leftAt.
+        // Self-leave can only SET leftAt (not clear it); the host is never
+        // tombstoned. Rejoin after kick requires a live invite code, so
+        // hosts should regenerate the code after kicking.
+        allow update: if (request.auth.uid == uid || isHost(tripId))
+          && resource.data.role == 'member'
+          && request.resource.data.role == 'member'
+          && request.resource.data.leftAt != null
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leftAt']);
+
+        allow delete: if false;
+      }
+
+      match /messages/{messageId} {
+        allow read: if isMember(tripId);
+        allow create: if isMember(tripId)
+          && request.resource.data.senderUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isHost(tripId)
+          || (isMember(tripId) && resource.data.senderUid == request.auth.uid);
+      }
+
+      match /itinerary/{itemId} {
+        allow read: if isMember(tripId);
+        allow create: if isMember(tripId)
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.status == 'proposed'
+          && request.resource.data.votes is map;
+        // Author edits their item's details (never votes or status); host
+        // edits anything (incl. status flip); any member may touch ONLY
+        // their own key inside votes.
+        allow update: if isHost(tripId)
+          || (isMember(tripId) && resource.data.createdBy == request.auth.uid
+              && request.resource.data.createdBy == resource.data.createdBy
+              && request.resource.data.status == resource.data.status
+              && request.resource.data.votes == resource.data.votes)
+          || (isMember(tripId)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes'])
+              && request.resource.data.votes.diff(resource.data.votes).affectedKeys().hasOnly([request.auth.uid]));
+        allow delete: if isHost(tripId)
+          || (isMember(tripId) && resource.data.createdBy == request.auth.uid);
+      }
+
+      match /expenses/{expenseId} {
+        allow read: if isMember(tripId);
+        allow create: if isMember(tripId)
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.amountCents is int
+          && request.resource.data.amountCents > 0
+          && request.resource.data.splits is map;
+        allow update: if isHost(tripId)
+          || (isMember(tripId) && resource.data.createdBy == request.auth.uid
+              && request.resource.data.createdBy == resource.data.createdBy);
+        allow delete: if isHost(tripId)
+          || (isMember(tripId) && resource.data.createdBy == request.auth.uid);
+      }
+
+      match /settlements/{settlementId} {
+        allow read: if isMember(tripId);
+        // Either party may record the settlement.
+        allow create: if isMember(tripId)
+          && request.resource.data.amountCents is int
+          && request.resource.data.amountCents > 0
+          && (request.resource.data.fromUid == request.auth.uid
+              || request.resource.data.toUid == request.auth.uid);
+        allow update: if false;
+        allow delete: if isHost(tripId)
+          || (isMember(tripId)
+              && (resource.data.fromUid == request.auth.uid
+                  || resource.data.toUid == request.auth.uid));
+      }
+
+      match /polls/{pollId} {
+        allow read: if isMember(tripId);
+        allow create: if isMember(tripId)
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.status == 'open'
+          && request.resource.data.votes is map
+          && request.resource.data.votes.size() == 0;
+        // Author/host manage the poll (never editing votes); any member may
+        // touch ONLY their own vote key, and only while the poll is open.
+        allow update: if isHost(tripId)
+          || (isMember(tripId) && resource.data.createdBy == request.auth.uid
+              && request.resource.data.createdBy == resource.data.createdBy
+              && request.resource.data.votes == resource.data.votes)
+          || (isMember(tripId)
+              && resource.data.status == 'open'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes'])
+              && request.resource.data.votes.diff(resource.data.votes).affectedKeys().hasOnly([request.auth.uid]));
+        allow delete: if isHost(tripId)
+          || (isMember(tripId) && resource.data.createdBy == request.auth.uid);
+      }
+    }
+  }
+}
